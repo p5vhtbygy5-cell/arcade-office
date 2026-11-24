@@ -4,7 +4,9 @@ const app=express(),srv=http.createServer(app),io=new Server(srv,{perMessageDefl
 const createScan=require('./scan'),createDeskFx=require('./deskfx');
 let lastFeedAt=0;
 const deskFx=createDeskFx({io});
-const scan=createScan({io,extra:()=>({lastFeedAt:lastFeedAt||null}),onEnrich:()=>refreshPositionEnrich()});
+// Outbound sieve is off unless SIEVE_ENABLED=1. POST /api/feed still stores it in memory.
+const SIEVE_ENABLED=process.env.SIEVE_ENABLED==='1';
+const scan=createScan({io,extra:()=>({lastFeedAt:lastFeedAt||null}),onEnrich:()=>refreshPositionEnrich(),sieveEnabled:SIEVE_ENABLED});
 scan.start();
 app.use(express.json({limit:'1mb'})); // per-seat sieves are up to 200 items on top of the rest of the feed
 function gzipJson(req,res,next){
@@ -238,7 +240,7 @@ function storeSieve(seat, raw){
   const prevSig=seatSieves[seat]?JSON.stringify(seatSieves[seat]):'';
   if(sig===prevSig) return false;
   seatSieves[seat]=next;
-  io.emit('sieve', sieveWire(seat, next));
+  if(SIEVE_ENABLED) io.emit('sieve', sieveWire(seat, next));
   if(seat==='scan') scan.setSieve(next);
   return true;
 }
@@ -314,22 +316,30 @@ function applyFeed(b){const errs=[];if(!b||typeof b!=='object')return {error:['b
 app.post('/api/feed',auth,(q,r)=>{const res=applyFeed(q.body);if(res.error)return r.status(400).json({error:'Błędne dane',details:res.error});r.json({ok:true,...res});});
 const noTm=t=>String(t||'').replace(/^\d\d:\d\d /,'');
 const dedupAdj=l=>{const o=[];for(const a of l){const p=o[o.length-1];if(p&&p.bot===a.bot&&noTm(p.text)===noTm(a.text))o[o.length-1]=a;else o.push(a);}return o;};
-app.get('/api/feed',(q,r)=>sendCachedJson(q,r,{lastFeedAt:lastFeedAt||null,positions:Object.values(positions).filter(p=>p.feed),activity:dedupAdj(feedActivity).slice(-100),posEvents,sieves:sieveSnapshot()}));
+app.get('/api/feed',(q,r)=>{
+  const body={lastFeedAt:lastFeedAt||null,positions:Object.values(positions).filter(p=>p.feed),activity:dedupAdj(feedActivity).slice(-100),posEvents};
+  if(SIEVE_ENABLED) body.sieves=sieveSnapshot();
+  sendCachedJson(q,r,body);
+});
 app.get('/api/scan',(q,r)=>{try{r.json(scan.snapshot());}catch(e){r.status(500).json({error:'scan'});}});
 app.get('/api/sieve',(q,r)=>{
+  if(!SIEVE_ENABLED) return r.json([]);
   const seat=String(q.query.seat||'').toLowerCase();
   if(!seat) return r.json(sieveSnapshot());
   if(!SIEVE_SEATS.includes(seat)) return r.status(400).json({error:'seat'});
   r.json(sieveWire(seat, seatSieves[seat]));
 });
-app.get('/api/vet',(q,r)=>r.json(sieveWire('vet', seatSieves.vet)));
+app.get('/api/vet',(q,r)=>{
+  if(!SIEVE_ENABLED) return r.json([]);
+  r.json(sieveWire('vet', seatSieves.vet));
+});
 app.get('/api/bot-events',(q,r)=>r.json(bots.events()));
 app.get('/api/portfolio',(q,r)=>sendCachedJson(q,r,portfolio||{empty:true,trades:0,series:[],recent:[],note:'brak historii portfela (feed jeszcze nie przysłał danych)'}));
 app.get('/api/desk',(q,r)=>r.json(desk||{error:'brak board.json'}));
 io.on('connection',s=>{
   s.emit('top10',deskTop10()||top10);
   s.emit('scan',scan.snapshot());
-  for(const seat of SIEVE_SEATS) s.emit('sieve', sieveWire(seat, seatSieves[seat]));
+  if(SIEVE_ENABLED) for(const seat of SIEVE_SEATS) s.emit('sieve', sieveWire(seat, seatSieves[seat]));
   s.emit('positions',allPositions());
   if(portfolio)s.emit('portfolio',portfolio);s.emit('posEvents',posEvents);
   s.emit('ticker',tickerOut());

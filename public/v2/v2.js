@@ -678,6 +678,13 @@ function sieveOf(bot){
   if(!sieveState[k]) sieveState[k]={batch:null, plan:null, frame:null, idx:0, timer:null, hold:false};
   return sieveState[k];
 }
+function sievePlaying(){
+  for(const b of SIEVE_SEATS){
+    const st=sieveState[b];
+    if(st&&(st.batch||st.frame)) return true;
+  }
+  return false;
+}
 function sieveActive(bot){
   const st=sieveState[String(bot||'').toUpperCase()];
   return !!(st&&st.batch&&Array.isArray(st.batch.items)&&st.batch.items.length);
@@ -1401,6 +1408,7 @@ socket.on('scan', d=>{
   scan=d;
   if(d.lastFeedAt) feedAt=d.lastFeedAt;
   if(Object.prototype.hasOwnProperty.call(d,'scan_sieve')) noteSieve('SCAN', d.scan_sieve);
+  else if(sievePlaying()) stopSieve();
   lastPipeSig='';
   renderPipeline();
   renderGauges();
@@ -1473,16 +1481,18 @@ async function loadHistory(){
     if(tick) ticker=tick;
     if(sc&&sc.tokens) scan=sc;
     let notedScan=false;
-    if(feed&&feed.sieves&&typeof feed.sieves==='object'){
+    const feedSieves=feed&&feed.sieves&&typeof feed.sieves==='object'?feed.sieves:null;
+    if(feedSieves){
       for(const seat of SIEVE_SEATS){
         const k=seat.toLowerCase();
-        if(Object.prototype.hasOwnProperty.call(feed.sieves, k)){
-          noteSieve(seat, feed.sieves[k]);
+        if(Object.prototype.hasOwnProperty.call(feedSieves, k)){
+          noteSieve(seat, feedSieves[k]);
           if(seat==='SCAN') notedScan=true;
         }
       }
     }
     if(!notedScan&&sc&&Object.prototype.hasOwnProperty.call(sc,'scan_sieve')) noteSieve('SCAN', sc.scan_sieve);
+    else if(!feedSieves&&!(sc&&Object.prototype.hasOwnProperty.call(sc,'scan_sieve'))&&sievePlaying()) stopSieve();
     if(bev&&typeof bev==='object') botEvents=bev;
     if((!Object.keys(positions).length)&&Array.isArray(pos)&&pos.length) takePositions(pos);
     statsReady=true;

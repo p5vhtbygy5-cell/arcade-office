@@ -2,7 +2,8 @@
 // DexScreener supplies price, changes, volume, txns, FDV, age, image, pool address.
 // GeckoTerminal supplies the 1h OHLCV chart and holder counts. GeckoTerminal is
 // capped at 8 requests/minute (their public guidance is about 10).
-module.exports=function createScan({io,extra,onEnrich}){
+module.exports=function createScan({io,extra,onEnrich,sieveEnabled}){
+const sieveOn=sieveEnabled===true;
 const ROTATE=10000;
 const GT_MAX=8, GT_WIN=60000;
 const NET={
@@ -99,10 +100,9 @@ function snapshot(now){
     index:idx, total:n, showMs:n?ROTATE-into:0,
     tokens:items.map((it,i)=>{const v=view(it); if(i!==idx){const c=v.chart; if(c) v.chart=null;} return v;}),
     prev:prev&&Array.isArray(prev.items)?{updatedAt:prev.updatedAt||null, items:prev.items.filter(notCheap).slice(0,12).map(it=>({symbol:it.symbol,chain:it.chain,stage:it.stage,reason:it.reason,price:num(it.price),marketCap:num(it.marketCap),liquidity:num(it.liquidity),change1h:num(it.change1h),address:it.address||null}))}:null,
-    dexError:dexErr, geckoPause:gtPause>now, scan_sieve:sieve||null
+    dexError:dexErr, geckoPause:gtPause>now
   };
-  try{Object.assign(base, extra?extra():null);}catch{}
-  return base;
+  return finishSnapshot(base);
 }
 function snapshotFull(now){
   now=now||Date.now();
@@ -114,9 +114,14 @@ function snapshotFull(now){
     index:idx, total:n, showMs:n?ROTATE-into:0,
     tokens:items.map(view),
     prev:prev&&Array.isArray(prev.items)?{updatedAt:prev.updatedAt||null, items:prev.items.filter(notCheap).slice(0,12).map(it=>({symbol:it.symbol,chain:it.chain,stage:it.stage,reason:it.reason,price:num(it.price),marketCap:num(it.marketCap),liquidity:num(it.liquidity),change1h:num(it.change1h),address:it.address||null}))}:null,
-    dexError:dexErr, geckoPause:gtPause>now, scan_sieve:sieve||null
+    dexError:dexErr, geckoPause:gtPause>now
   };
+  return finishSnapshot(base);
+}
+function finishSnapshot(base){
   try{Object.assign(base, extra?extra():null);}catch{}
+  if(sieveOn) base.scan_sieve=sieve||null;
+  else delete base.scan_sieve;
   return base;
 }
 function watch(list){
