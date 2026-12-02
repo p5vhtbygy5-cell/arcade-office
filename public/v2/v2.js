@@ -13,6 +13,9 @@ const fixtureOn=/\b(demo|fixture)=1\b/.test(location.search);
 const badgeOn=fixtureOn||/\bbadge=fixture\b/.test(location.search);
 
 let me=null, players={}, positions={}, portfolio=null, ticker=null, scan=null;
+let tapes={}, rotorFrame={}, skew=0;
+const rotorAt={};
+let riskPid=null, riskN=-1;
 let botEvents={}, feedAt=0, posEvents=[], chatHist=[], joined=false, myName='';
 let fixture=false, lastPosSig='', lastPortSig='', lastPipeSig='', lastChatSig='', lastEvSig='', lastTickSig='';
 let statsReady=false;
@@ -534,9 +537,31 @@ function tokenImage(sym){
   }
   return null;
 }
+function scanPassed(tok){
+  const s=String(tok&&tok.stage||'').toLowerCase();
+  if(!s) return false;
+  if(s==='pass'||/_pass$/.test(s)) return true;
+  return s==='picked'||s==='filled'||s==='handoff'||s==='order';
+}
+function scanRotIndex(now){
+  const toks=scan&&scan.tokens;
+  const n=toks&&toks.length||0;
+  if(!n) return -1;
+  const t=now||Date.now();
+  const rot=scan.rotateMs>0?scan.rotateMs:10000;
+  const start=Number.isFinite(+scan.cycleMs)?+scan.cycleMs:t;
+  const idx=Math.floor((t+skew-start)/rot);
+  return ((idx%n)+n)%n;
+}
+const TAPE_PHASE={VET:1,BOOK:2,SIZE:3,FILLS:4,RISK:5};
+function phaseIndex(seat, len, now){
+  if(!len) return 0;
+  const phase=Math.floor(((now||Date.now())+skew)/10000)+(TAPE_PHASE[seat]||0);
+  return ((phase%len)+len)%len;
+}
 function currentScanTok(){
-  if(!scan||!scan.tokens||!scan.tokens.length) return null;
-  const i=Math.max(0, scan.index|0)%scan.tokens.length;
+  const i=scanRotIndex(Date.now());
+  if(i<0) return null;
   return scan.tokens[i];
 }
 function seatState(bot){
@@ -547,6 +572,7 @@ function seatState(bot){
     const frame=sieveOf(bot).frame;
     if(frame) return frame;
   }
+  if(rotorFrame[bot]) return rotorFrame[bot];
   if(bot==='SCAN'){
     const tok=currentScanTok();
     token=tok?(tok.displaySymbol||tok.symbol):pick(/Skan(?:uję|uje|):\s*(\S+)/i)||pick(/token(?:ow|ów)?\b.*?(\p{L}[\p{L}\p{N}_-]{1,20})/u);
@@ -607,12 +633,20 @@ function seatState(bot){
     const hit=scan.tokens.find(x=>[x.symbol,x.displaySymbol].some(s=>String(s||'').toUpperCase()===String(token).toUpperCase()));
     if(hit&&hit.reason) tag=hit.reason;
   }
-  return {
+  const st={
     token:token||null,
     count:count==null?null:count,
     tag:(tag&&String(tag).slice(0,32))||null,
     image:image||null
   };
+  if(bot==='SCAN'){
+    const tok=currentScanTok();
+    const step=scanRotIndex(Date.now());
+    if(step>=0) st.step=step;
+    st.pass=scanPassed(tok);
+    if(st.pass){ st.usePlaceholder=!st.image; st.sieve=true; }
+  }
+  return st;
 }
 function stationHtml(bot, st){
   const tok=st.token||'–';
@@ -655,7 +689,7 @@ function renderPipeline(){
     el.dataset.sig=part;
     el.innerHTML=stationHtml(bot, st);
     if(st.pass){
-      const key=String(st.token)+'|'+String(st.count);
+      const key=String(st.token)+'|'+String(st.count)+(st.step==null?'':'|'+st.step);
       if(el.dataset.passKey!==key){
         el.classList.remove('pass');
         void el.offsetWidth;
@@ -671,6 +705,74 @@ function renderPipeline(){
       if(tok){tok.classList.add('swap'); setTimeout(()=>tok.classList.remove('swap'), 180);}
     }
   });
+}
+function tapeFrame(row, idx){
+  const pass=!!(row&&row.h===1);
+  const image=row&&row.image||null;
+  const reason=row&&row.r?String(row.r):'';
+  return {
+    token:row&&row.s?String(row.s):null,
+    count:idx+1,
+    tag:pass?'PASS → NEXT':(reason?reason.slice(0,40):null),
+    image:image,
+    pass:pass,
+    step:idx,
+    usePlaceholder:!image,
+    sieve:true
+  };
+}
+function riskFrame(list, idx){
+  const p=list[idx];
+  const pnl=p?pnlOf(p):NaN;
+  let tag=null;
+  if(Number.isFinite(pnl)) tag=fmtPct(pnl);
+  else if(p&&p.status) tag=String(p.status).replace(/[\u0000-\u001f]/g,'').trim().slice(0,32);
+  const image=p&&p.image||null;
+  return {
+    token:p?showName(p)||null:null,
+    count:Object.keys(positions).length||list.length,
+    tag:tag||null,
+    image:image,
+    pass:false,
+    step:idx,
+    usePlaceholder:!image,
+    sieve:true
+  };
+}
+function tickRotor(){
+  const now=Date.now();
+  let changed=false;
+  const sIdx=scanRotIndex(now);
+  if(rotorAt.SCAN!==sIdx){ rotorAt.SCAN=sIdx; changed=true; }
+  for(const seat of ['VET','BOOK','SIZE','FILLS']){
+    const key=seat.toLowerCase();
+    const rows=Array.isArray(tapes[key])?tapes[key]:[];
+    if(!rows.length){
+      if(rotorFrame[seat]||rotorAt[seat]!=null){ delete rotorFrame[seat]; delete rotorAt[seat]; changed=true; }
+      continue;
+    }
+    const idx=phaseIndex(seat, rows.length, now);
+    if(rotorAt[seat]===idx && rotorFrame[seat]) continue;
+    rotorAt[seat]=idx;
+    rotorFrame[seat]=tapeFrame(rows[idx], idx);
+    changed=true;
+  }
+  const opens=rankedPositions();
+  if(!opens.length){
+    if(rotorFrame.RISK||rotorAt.RISK!=null){ delete rotorFrame.RISK; delete rotorAt.RISK; changed=true; }
+    riskPid=null; riskN=0;
+  }else{
+    const idx=phaseIndex('RISK', opens.length, now);
+    const p=opens[idx];
+    const pid=p&&p.id||null;
+    const n=Object.keys(positions).length;
+    if(rotorAt.RISK!==idx || riskPid!==pid || riskN!==n || !rotorFrame.RISK){
+      rotorAt.RISK=idx; riskPid=pid; riskN=n;
+      rotorFrame.RISK=riskFrame(opens, idx);
+      changed=true;
+    }
+  }
+  if(changed){ lastPipeSig=''; renderPipeline(); }
 }
 
 function sieveOf(bot){
@@ -1403,9 +1505,16 @@ socket.on('position', p=>{if(!p||!p.id) return; positions[p.id]=p; feedAt=Date.n
 socket.on('positionClosed', id=>{delete positions[id]; lastPosSig=''; lastPipeSig=''; renderAll();});
 socket.on('portfolio', d=>{if(d&&typeof d==='object'&&!d.empty){portfolio=d; feedAt=Date.now(); lastPortSig=''; renderPort(); renderGauges();}});
 socket.on('ticker', d=>{if(d&&typeof d==='object'){ticker=d; lastTickSig=''; renderTicker();}});
+socket.on('tapes', d=>{
+  if(!d||typeof d!=='object') return;
+  Object.assign(tapes, d);
+  for(const k of Object.keys(d)) delete rotorAt[String(k).toUpperCase()];
+  tickRotor();
+});
 socket.on('scan', d=>{
   if(!d||typeof d!=='object') return;
   scan=d;
+  if(typeof d.serverNow==='number'&&Number.isFinite(d.serverNow)) skew=d.serverNow-Date.now();
   if(d.lastFeedAt) feedAt=d.lastFeedAt;
   if(Object.prototype.hasOwnProperty.call(d,'scan_sieve')) noteSieve('SCAN', d.scan_sieve);
   else if(sievePlaying()) stopSieve();
@@ -1465,13 +1574,14 @@ async function loadJSON(url){
 }
 async function loadHistory(){
   try{
-    const [feed, port, tick, sc, bev, pos]=await Promise.all([
+    const [feed, port, tick, sc, bev, pos, tp]=await Promise.all([
       loadJSON('/api/feed'),
       loadJSON('/api/portfolio'),
       loadJSON('/api/ticker'),
       loadJSON('/api/scan'),
       loadJSON('/api/bot-events'),
-      loadJSON('/api/positions')
+      loadJSON('/api/positions'),
+      loadJSON('/api/tapes').catch(()=>null)
     ]);
     if(feed&&Array.isArray(feed.activity)) chatHist=feed.activity.slice(-80);
     if(feed&&feed.posEvents) posEvents=feed.posEvents;
@@ -1480,6 +1590,12 @@ async function loadHistory(){
     if(port&&!port.empty) portfolio=port;
     if(tick) ticker=tick;
     if(sc&&sc.tokens) scan=sc;
+    if(sc&&typeof sc.serverNow==='number'&&Number.isFinite(sc.serverNow)) skew=sc.serverNow-Date.now();
+    if(tp&&typeof tp==='object'){
+      for(const k of ['vet','book','size','fills']){
+        if(!Object.prototype.hasOwnProperty.call(tapes, k)&&Array.isArray(tp[k])) tapes[k]=tp[k];
+      }
+    }
     let notedScan=false;
     const feedSieves=feed&&feed.sieves&&typeof feed.sieves==='object'?feed.sieves:null;
     if(feedSieves){
@@ -1498,6 +1614,7 @@ async function loadHistory(){
     statsReady=true;
   }catch(e){console.log('history', e.message);}
   lastChatSig=lastEvSig=lastPipeSig='';
+  tickRotor();
   renderAll();
 }
 
@@ -1595,11 +1712,11 @@ paintClock(Date.now());
 setInterval(()=>{
   paintClock(Date.now());
   renderGauges();
-  if(scan&&scan.tokens&&scan.tokens.length){ /* rotate with server index if present */ renderPipeline(); }
+  tickRotor();
 },1000);
 
 paintAudio();
-window.AO2={positions:()=>positions, portfolio:()=>portfolio, scan:()=>scan, fixture:()=>fixture, render:renderAll,
+window.AO2={positions:()=>positions, portfolio:()=>portfolio, scan:()=>scan, tapes:()=>tapes, rotor:()=>rotorFrame, skew:()=>skew, scanPassed, scanRotIndex, fixture:()=>fixture, render:renderAll,
   sieve:(seat)=>sieveOf(seat||'SCAN').frame, dwells:(seat)=>sieveOf(seat||'SCAN').plan, sieveOriginMs, holdSieve, noteSieve, stopSieve, sieveActive, sieveOf, kickVet, queue:()=>sieveQueued, scanPassShown:()=>scanPassShown,
   sfxLog:()=>sfxLog.slice(), speaker:()=>speakerOn,
   gauges:()=>Array.from(document.querySelectorAll('#gauges .mano')).map(el=>{

@@ -89,11 +89,87 @@ async function ready(){
       {ticker:'SPHERE',chain:'solana',priceUSD:1,marketCap:10,stage:'filled',reason:'crowd'},
       {ticker:'STEALTH',chain:'solana',priceUSD:1,marketCap:10,stage:'held_skip',reason:'chase_5m'}
     ],
+    tapes:{
+      vet:[
+        {s:'MILES',g:'soft_pass',r:'holders ok',m:150000,h:1,i:'AbcdEf12'},
+        {s:'WOOP',g:'soft_reject',r:'crowd',m:10000,h:0,i:'ZzYyXx99'}
+      ],
+      book:[
+        {s:'RICO',g:'picked',r:'chase',m:80000,h:1,i:'QqWwEe11'},
+        {s:'NOPE',g:'reject',r:'thin',m:5000,h:0,i:'AaBbCc22'}
+      ],
+      size:[
+        {s:'MOGMAS',g:'order',r:'size',m:42000,h:1,i:'MmNnBb22'},
+        {s:'THIN',g:'size_zero',r:'zero',m:1000,h:0,i:'TtHhIi33'}
+      ],
+      fills:[
+        {s:'SPHERE',g:'filled',r:'fill',m:300000,h:1,i:'SsPpHh33'},
+        {s:'STEALTH',g:'held_skip',r:'held',m:9000,h:0,i:'HhEeLl44'}
+      ]
+    },
     top10_rule:'fixture', top10_cycle_ts:new Date(now).toISOString()
   };
   const post=await fetch(U+'/api/feed',{method:'POST',headers:{'content-type':'application/json',authorization:'Bearer '+TOKEN},body:JSON.stringify(body)});
   if(!post.ok) throw new Error('feed '+post.status+' '+await post.text());
   const br=await p.launch({executablePath:CHROME,args:['--no-sandbox','--disable-dev-shm-usage','--hide-scrollbars']});
+  async function readPlates(pg){
+    return pg.evaluate(()=>{
+      const AO=window.AO2;
+      const now=Date.now();
+      const scan=AO.scan()||{tokens:[]};
+      const tapes=AO.tapes()||{};
+      const rotor=AO.rotor()||{};
+      return ['SCAN','VET','BOOK','SIZE','FILLS','RISK'].map(seat=>{
+        const el=document.querySelector('.station[data-seat="'+seat+'"]');
+        const name=el&&el.querySelector('.tname');
+        const lab=el&&el.querySelector('.stamp .lab');
+        const dig=el&&el.querySelector('.nixie .digit');
+        const tag=el&&el.querySelector('.tag .txt');
+        let expect=false, idx=-1, n=0;
+        if(seat==='SCAN'){
+          idx=AO.scanRotIndex(now);
+          n=(scan.tokens||[]).length;
+          expect=idx>=0&&!!AO.scanPassed(scan.tokens[idx]);
+        }else if(seat==='RISK'){
+          expect=false;
+          n=Object.keys(AO.positions()||{}).length;
+          idx=rotor.RISK&&rotor.RISK.step!=null?rotor.RISK.step:-1;
+        }else{
+          const rows=tapes[seat.toLowerCase()]||[];
+          n=rows.length;
+          const frame=rotor[seat];
+          idx=frame&&frame.step!=null?frame.step:-1;
+          expect=!!(frame&&frame.pass);
+        }
+        return {
+          seat, token:name?name.textContent:'', pass:!!(el&&el.classList.contains('pass')),
+          stamp:lab?lab.textContent:'', count:dig?dig.textContent:'', tag:tag?tag.textContent:'',
+          expect, idx, n
+        };
+      });
+    });
+  }
+  function checkPlates(rows, label, quiet){
+    const bad=rows.filter(r=>{
+      if(r.pass!==r.expect) return true;
+      if(r.expect&&r.stamp!=='PASS') return true;
+      if(!r.expect&&r.stamp) return true;
+      if(r.expect&&r.seat!=='SCAN'&&r.tag!=='PASS → NEXT') return true;
+      if(r.seat!=='SCAN'&&r.seat!=='RISK'&&r.n&&r.idx>=0&&r.count!==String(r.idx+1)) return true;
+      return false;
+    });
+    if(bad.length) throw new Error(label+' '+JSON.stringify(bad));
+    if(!quiet) console.log(label+' '+rows.map(r=>r.seat+':'+(r.pass?'PASS ':'')+r.token+'@'+r.idx).join(' | '));
+  }
+  async function stablePlates(pg, label){
+    let last=null;
+    for(let i=0;i<10;i++){
+      const rows=await readPlates(pg);
+      try{ checkPlates(rows,label||'sync',!label); return rows; }
+      catch(e){ last=e; await wait(200); }
+    }
+    throw last;
+  }
   async function shot(name, w, h, mobile){
     const pg=await br.newPage();
     pg.on('pageerror',e=>console.log('PAGEERROR',e.message));
@@ -107,6 +183,32 @@ async function ready(){
     console.log('zapisano '+dest);
   }
   try{
+    const probe=await br.newPage();
+    probe.on('pageerror',e=>console.log('PAGEERROR',e.message));
+    await probe.setViewport({width:1920,height:1080,deviceScaleFactor:1});
+    await probe.goto(U+'/v2?badge=fixture',{waitUntil:'networkidle0',timeout:30000});
+    await probe.waitForFunction(()=>window.AO2&&window.AO2.rotor&&window.AO2.rotor().VET&&window.AO2.rotor().VET.token,{timeout:8000});
+    const before=await stablePlates(probe,'pieczątka');
+    const t0=Date.now();
+    let scanOnce=null, vetOnce=null;
+    while(Date.now()-t0<22000&&(!scanOnce||!vetOnce)){
+      await wait(250);
+      let cur;
+      try{ cur=await readPlates(probe); checkPlates(cur,'sync',true); }
+      catch(e){ continue; }
+      if(!scanOnce&&cur.find(r=>r.seat==='SCAN').idx!==before.find(r=>r.seat==='SCAN').idx) scanOnce=cur;
+      if(!vetOnce&&cur.find(r=>r.seat==='VET').idx!==before.find(r=>r.seat==='VET').idx) vetOnce=cur;
+    }
+    if(!scanOnce) throw new Error('SCAN nie zmienił indeksu rotora');
+    if(!vetOnce) throw new Error('VET nie obrócił taśmy');
+    const scanA=before.find(r=>r.seat==='SCAN'), scanB=scanOnce.find(r=>r.seat==='SCAN');
+    const vetA=before.find(r=>r.seat==='VET'), vetB=vetOnce.find(r=>r.seat==='VET');
+    if(scanB.token===scanA.token) throw new Error('SCAN został na tym samym tokenie '+scanA.token);
+    if(vetB.token===vetA.token) throw new Error('VET został na tym samym tokenie '+vetA.token);
+    if(vetA.pass===vetB.pass) throw new Error('VET nie przełączył pieczątki PASS między h=1 i h=0');
+    console.log('pieczątka przy obrocie SCAN '+scanOnce.map(r=>r.seat+':'+(r.pass?'PASS ':'')+r.token).join(' | '));
+    console.log('pieczątka przy obrocie VET '+vetOnce.map(r=>r.seat+':'+(r.pass?'PASS ':'')+r.token).join(' | '));
+    await probe.close();
     await shot('v2-1920x1080.png',1920,1080,false);
     await shot('v2-390x844.png',390,844,true);
     // also a copy next to the old screenshot.js output for the repo report

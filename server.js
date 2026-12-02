@@ -137,7 +137,7 @@ function deskPosition(){const p=desk&&desk.position;if(!p)return null;const hb=p
     note:`${p.chain} · order ${p.order_id} · entry ${p.entry_priceUSD??'brak'} · ref ${p.reference_priceUSD??'-'} · ${p.risk_status}`,openedAt:Date.parse(p.ts)||Date.now(),updatedAt:Date.parse(desk.updatedAt)||Date.now()};}
 const allPositions=()=>{const d=Date.now()-lastFeedAt<15*60000?null:deskPosition();return d?[d,...Object.values(positions)]:Object.values(positions);};
 const finTop=v=>typeof v==='number'&&isFinite(v)?v:(typeof v==='string'&&v.trim()!==''&&isFinite(+v)?+v:null);
-function deskItems(l){return (Array.isArray(l)?l:[]).filter(c=>{const s=String(c&&c.stage||'').toLowerCase();return s!=='cheap_reject'&&s!=='chp-'&&s!=='chp';}).slice(0,12).map((c,i)=>({
+function deskItems(l){return (Array.isArray(l)?l:[]).slice(0,12).map((c,i)=>({
   rank:i+1,symbol:String(c.ticker??c.symbol??'').replace(/[<>]/g,'').slice(0,40),name:c.name?String(c.name).replace(/[<>]/g,'').slice(0,40):String(c.chain||''),chain:c.chain||null,
   address:cleanAddr(c.address),price:finTop(c.priceUSD??c.price),marketCap:finTop(c.marketCap),fdv:finTop(c.fdv),liquidity:finTop(c.liquidity),
   volume:finTop(c.volume??c.volume_h1),change5m:finTop(c.change_5m??c.change5m),change1h:finTop(c.change_1h??c.change1h),change6h:finTop(c.change_6h??c.change6h),
@@ -255,6 +255,49 @@ function enrichPosition(p){if(!p||!p.address)return false;const v=scan.lookup(p.
   p.change5m=v.change5m;p.change24h=v.change24h;if(v.change24h!=null)p.h24=v.change24h;p.volume1h=v.volume1h;p.fdv=v.fdv;p.buys1h=v.buys1h;p.sells1h=v.sells1h;p.pairCreatedAt=v.pairCreatedAt;p.holders=v.holders;p.holdersTop10=v.holdersTop10;
   if(v.chart)p.chart=v.chart;if(v.image&&!p.image)p.image=v.image;return true;}
 function refreshPositionEnrich(){let changed=false;for(const p of Object.values(positions))if(p&&p.feed&&enrichPosition(p))changed=true;if(changed)io.emit('positions',allPositions());}
+const TAPE_SEATS=['vet','book','size','fills'];
+const deskTapes={vet:[],book:[],size:[],fills:[]};
+const tapeSig={vet:'[]',book:'[]',size:'[]',fills:'[]'};
+function tapeNum(v){
+  if(v==null||v==='') return null;
+  const n=typeof v==='number'?v:+v;
+  return (typeof v==='number'||(typeof v==='string'&&String(v).trim()!==''))&&Number.isFinite(n)?n:null;
+}
+function cleanTapeRow(raw){
+  if(!raw||typeof raw!=='object') return null;
+  let s=String(raw.s??'').replace(/[<>]/g,'').replace(/[\u0000-\u001f]/g,'').trim();
+  s=[...s].slice(0,16).join('');
+  if(!s) return null;
+  const g=String(raw.g??'').toLowerCase().replace(/[^a-z_]/g,'').slice(0,24);
+  const r=String(raw.r??'').replace(/[\u0000-\u001f]/g,'').slice(0,40);
+  const h=raw.h===1?1:0;
+  const i=typeof raw.i==='string'&&/^[A-Za-z0-9_-]{6,40}$/.test(raw.i)?raw.i:null;
+  const image=i?('https://cdn.dexscreener.com/cms/images/'+i+'?width=96&height=96&quality=60&format=auto'):null;
+  return {s, g, r, m:tapeNum(raw.m), h, i, image};
+}
+function cleanTapeList(list){
+  const out=[];
+  for(const raw of (Array.isArray(list)?list:[])){
+    if(out.length>=10) break;
+    const row=cleanTapeRow(raw);
+    if(row) out.push(row);
+  }
+  return out;
+}
+function tapesAll(){return {vet:deskTapes.vet,book:deskTapes.book,size:deskTapes.size,fills:deskTapes.fills};}
+function storeTapes(raw){
+  if(!raw||typeof raw!=='object'||Array.isArray(raw)) return;
+  const changed={};
+  let any=false;
+  for(const seat of TAPE_SEATS){
+    if(!Object.prototype.hasOwnProperty.call(raw, seat)) continue;
+    const rows=cleanTapeList(raw[seat]);
+    const sig=JSON.stringify(rows);
+    if(sig===tapeSig[seat]) continue;
+    tapeSig[seat]=sig; deskTapes[seat]=rows; changed[seat]=rows; any=true;
+  }
+  if(any) io.emit('tapes', changed);
+}
 function applyFeed(b){const errs=[];if(!b||typeof b!=='object')return {error:['body: obiekt JSON']};
   const ps=b.positions,acts=b.activity??[];if(!Array.isArray(ps))errs.push('positions: tablica');if(!Array.isArray(acts))errs.push('activity: tablica');
   const clean=[];if(Array.isArray(ps))ps.slice(0,50).forEach((p,i)=>{const e=[];const id=String(p&&p.id||'');if(!/^[A-Za-z0-9_.:-]{1,80}$/.test(id))e.push('id');
@@ -305,6 +348,7 @@ function applyFeed(b){const errs=[];if(!b||typeof b!=='object')return {error:['b
   announce.forEach((a,i)=>setTimeout(()=>{const tm=/^\d\d:\d\d /.test(a.text)?a.text.slice(0,6):'',bt=tm?a.text.slice(6):a.text;io.emit('chat',{system:true,bot:a.bot,text:`${tm}🤖 ${a.bot}: ${bt}`,kind:a.kind||'',scope:'global',ts:Date.now()});io.emit('bubble',{id:'bot-'+a.bot,text:bt});bots.nudge(a.bot);},i*1500));
   if(b.top10&&Array.isArray(b.top10)&&b.top10.length){desk={...(desk||{}),top10:b.top10.slice(0,30),top10_cycle_ts:b.top10_cycle_ts,top10_prev:Array.isArray(b.top10_prev)?b.top10_prev.slice(0,30):null,top10_prev_cycle_ts:b.top10_prev_cycle_ts||null,top10_rule:b.top10_rule,updatedAt:b.updatedAt};publishDesk();}
   for(const seat of SIEVE_SEATS){const key=seat+'_sieve'; if(Object.prototype.hasOwnProperty.call(b,key)) storeSieve(seat, b[key]);}
+  if(b.tapes&&typeof b.tapes==='object') storeTapes(b.tapes);
   if(b.news&&typeof b.news==='object'&&Array.isArray(b.news.items)){const items=b.news.items.slice(0,20).map(x=>({title:String(x&&x.title||'').replace(/[<>]/g,'').slice(0,140),source:String(x&&x.source||'').replace(/[<>]/g,'').slice(0,40),category:String(x&&x.category||'').slice(0,20),publishedAt:+(x&&x.publishedAt)||null})).filter(x=>x.title);
     if(items.length){feedNews={items,updatedAt:Date.parse(b.news.updatedAt)||Date.now(),error:null,source:'feed:'+String(b.news.source||'desk').slice(0,30)};io.emit('ticker',tickerOut());}}
   if(b.botEvents&&typeof b.botEvents==='object'){const ev={};for(const n of BOT_NAMES){const l=b.botEvents[n];ev[n]=(Array.isArray(l)?l:[]).slice(0,10).map(x=>({ts:String(x&&x.ts||'').slice(0,40),
@@ -322,6 +366,7 @@ app.get('/api/feed',(q,r)=>{
   sendCachedJson(q,r,body);
 });
 app.get('/api/scan',(q,r)=>{try{r.json(scan.snapshot());}catch(e){r.status(500).json({error:'scan'});}});
+app.get('/api/tapes',(q,r)=>sendCachedJson(q,r,tapesAll()));
 app.get('/api/sieve',(q,r)=>{
   if(!SIEVE_ENABLED) return r.json([]);
   const seat=String(q.query.seat||'').toLowerCase();
@@ -338,7 +383,8 @@ app.get('/api/portfolio',(q,r)=>sendCachedJson(q,r,portfolio||{empty:true,trades
 app.get('/api/desk',(q,r)=>r.json(desk||{error:'brak board.json'}));
 io.on('connection',s=>{
   s.emit('top10',deskTop10()||top10);
-  s.emit('scan',scan.snapshot());
+  s.emit('scan',scan.wire());
+  s.emit('tapes',tapesAll());
   if(SIEVE_ENABLED) for(const seat of SIEVE_SEATS) s.emit('sieve', sieveWire(seat, seatSieves[seat]));
   s.emit('positions',allPositions());
   if(portfolio)s.emit('portfolio',portfolio);s.emit('posEvents',posEvents);

@@ -112,10 +112,45 @@ try{let t10=null;for(let i=0;i<30&&!t10;i++){await wait(150);t10=await fetch('ht
  const gf=await fetch(F).then(r=>r.json());chk(gf.lastFeedAt&&gf.activity.length==3&&gf.positions.length==0,'GET /api/feed');
  fr=await fp({positions:[],activity:[],top10:[{ticker:'AAA',chain:'solana',priceUSD:1,marketCap:10,liquidity:5,change_1h:1.5,stage:'soft_pass',reason:'soft pass >50 <1 ≥2\u0001',name:'Na<me>'},{ticker:'BBB',chain:'solana',priceUSD:1,marketCap:10,liquidity:5,change_1h:-1,stage:'cheap_reject',reason:'cheap'}],top10_rule:'test',top10_cycle_ts:'2026-10-27T12:00:00Z'});
  const sc=await fetch('http://localhost:3999/api/scan').then(r=>r.json());
- chk(sc.total===1&&sc.tokens&&sc.tokens[0].symbol==='AAA'&&!sc.tokens.some(t=>String(t.symbol).toUpperCase()==='BBB'),'Skan: cheap_reject (CHP-) nie wchodzi na tablicę');
+ chk(sc.total===2&&sc.tokens&&sc.tokens[0].symbol==='AAA'&&sc.tokens.some(t=>String(t.symbol).toUpperCase()==='BBB'),'Skan: cheap_reject zostaje na tablicy (desk sam paduje top10)');
  const deskTop=await fetch('http://localhost:3999/api/top10').then(r=>r.json());
  const aaa=deskTop&&deskTop.items&&deskTop.items.find(x=>x.symbol==='AAA');
  chk(!!(aaa&&aaa.reason==='soft pass >50 <1 ≥2'&&aaa.name==='Name'&&aaa.symbol==='AAA'),'deskItems zostawia < > ≥ w reason, ścina sterujące, a nazwę i ticker nadal czyści z <>');
+ {
+  await wait(250);
+  const scanEv=[...fev].reverse().find(([e])=>e==='scan');
+  const slim=scanEv&&scanEv[1]&&scanEv[1].tokens&&scanEv[1].tokens.find(t=>t.symbol==='AAA');
+  chk(!!(slim&&!('chart' in slim)&&!('holders' in slim)&&!('honeypot' in slim)&&'displaySymbol' in slim&&'change1h' in slim&&sc.tokens[0]&&('chart' in sc.tokens[0])&&('holders' in sc.tokens[0])),'Socket scan jest szczupły, GET /api/scan zostaje pełny');
+ }
+ const nTape=fev.length;
+ fr=await fp({positions:[],activity:[],tapes:{
+   vet:[
+     {s:'<Ab>C\u0001',g:'Soft_Pass',r:'a<b>\u0007ok',m:1500,h:1,i:'Abcdef_1'},
+     {s:'   ',g:'x',r:'z',m:1,h:1,i:'Abcdef_1'},
+     {s:'NOPE',g:'reject',r:'no',m:'nope',h:2,i:'short'},
+     {s:'12345678901234567890',g:'picked',r:'<>keep',m:'12.5',h:0,i:'bad id!'}
+   ],
+   book:[{s:'BOOKY',g:'filled',r:'x',m:null,h:0,i:null}],
+   size:Array.from({length:12},(_,i)=>({s:'S'+i,g:'pass',r:'r'+i,m:i,h:i%2===0?1:0,i:'Img_id_'+i+'x'}))
+ }});
+ chk(fr.s===200,'Feed z tapes -> 200');
+ await wait(300);
+ const tapes=await fetch('http://localhost:3999/api/tapes').then(r=>r.json());
+ const imgUrl='https://cdn.dexscreener.com/cms/images/Abcdef_1?width=96&height=96&quality=60&format=auto';
+ chk(tapes.vet&&tapes.vet[0].s==='AbC'&&tapes.vet[0].g==='soft_pass'&&tapes.vet[0].r==='a<b>ok'&&tapes.vet[0].m===1500&&tapes.vet[0].h===1&&tapes.vet[0].i==='Abcdef_1'&&tapes.vet[0].image===imgUrl,'tapes: symbol, stage, reason, mcap, h i obraz CDN');
+ chk(tapes.vet.length===3&&tapes.vet[1].s==='NOPE'&&tapes.vet[1].h===0&&tapes.vet[1].m===null&&tapes.vet[1].i===null&&tapes.vet[1].image===null&&tapes.vet[2].s==='1234567890123456'&&tapes.vet[2].m===12.5,'tapes: puste s odpada, h tylko 0/1, złe i odpada, s max 16');
+ chk(tapes.size&&tapes.size.length===10&&tapes.size[0].s==='S0'&&tapes.size[0].h===1&&tapes.size[9].s==='S9','tapes: najwyżej 10 wierszy');
+ chk(tapes.book&&tapes.book[0].s==='BOOKY'&&tapes.book[0].g==='filled'&&tapes.book[0].m===null&&tapes.book[0].image===null&&Array.isArray(tapes.fills)&&tapes.fills.length===0,'tapes: book bez obrazu, brakujący fills zostaje pusty');
+ const tapeEv=fev.slice(nTape).filter(([e])=>e==='tapes');
+ chk(tapeEv.length===1&&tapeEv[0][1].vet&&tapeEv[0][1].book&&tapeEv[0][1].size&&!Object.prototype.hasOwnProperty.call(tapeEv[0][1],'fills'),'Socket tapes tylko dla zmienionych miejsc');
+ const nTape2=fev.length;
+ fr=await fp({positions:[],activity:[],tapes:{vet:tapes.vet,book:[{s:'BOOKY',g:'filled',r:'x',m:null,h:0,i:null}]}});
+ await wait(200);
+ chk(fr.s===200&&fev.slice(nTape2).filter(([e])=>e==='tapes').length===0,'Powtórzone tapes nie emitują drugi raz');
+ fr=await fp({positions:[],activity:[],tapes:{vet:[],book:[],size:[],fills:[]}});
+ await wait(200);
+ const clearedT=await fetch('http://localhost:3999/api/tapes').then(r=>r.json());
+ chk(clearedT.vet.length===0&&clearedT.book.length===0&&clearedT.size.length===0&&clearedT.fills.length===0,'Puste tapes czyszczą seat');
  const sieve={batch_id:'20261109T232157',cycleTs:'2026-11-09T23:21:57+01:00',interval_s:142,gap_s:20,batch_s:121.7,total:3,total_uncapped:3,handoff_n:1,preview:false,cap:200,items:[
    {symbol:'forg',address:'MintForg',chain:'solana',image:'https://img.example/forg.png',mcap_usd:143943,marketCap:143943,stage:'cheap_reject',reason:'holders=45, top_10=1.00',handoff:false},
    {symbol:'MILES',address:'MintMiles',chain:'solana',image:'javascript:alert(1)',stage:'soft_pass',reason:'handoff',handoff:true},
@@ -132,14 +167,14 @@ try{let t10=null;for(let i=0;i<30&&!t10;i++){await wait(150);t10=await fetch('ht
  chk(sv&&sv.items[0].symbol==='forg'&&sv.items[0].stage==='cheap_reject'&&sv.items[0].handoff===false&&sv.items[0].image==='https://img.example/forg.png','Sito trzyma cheap_reject i obraz https');
  chk(sv&&sv.items[1].symbol==='MILES'&&sv.items[1].handoff===true&&sv.items[1].image==null,'handoff=true zostaje, obraz nie-http odpada');
  chk(sv&&sv.items[2].symbol==='SKIPSTAGE'&&sv.items[2].handoff===true,'stage handoff liczy się jako przekazanie; pusty symbol odpada');
- chk(sc2.total===1&&sc2.tokens[0].symbol==='AAA'&&!sc2.tokens.some(t=>t.symbol==='forg'),'Ranking top-12 bez zmian, gdy sito jest obok');
+ chk(sc2.total===2&&sc2.tokens[0].symbol==='AAA'&&!sc2.tokens.some(t=>t.symbol==='forg'),'Ranking top-12 bez zmian, gdy sito jest obok');
  chk(fev.slice(nScan).some(([e,d])=>e==='scan'&&d.scan_sieve&&d.scan_sieve.batch_id==='20261109T232157'),'Socket scan niesie scan_sieve');
  fr=await fp({positions:[],activity:[]});
  sc2=await fetch('http://localhost:3999/api/scan').then(r=>r.json());
  chk(sc2.scan_sieve&&sc2.scan_sieve.batch_id==='20261109T232157','Feed bez pola scan_sieve zostawia poprzednie sito');
  fr=await fp({positions:[],activity:[],scan_sieve:null});
  sc2=await fetch('http://localhost:3999/api/scan').then(r=>r.json());
- chk(sc2.scan_sieve==null&&sc2.total===1,'scan_sieve:null czyści sito, top-12 zostaje');
+ chk(sc2.scan_sieve==null&&sc2.total===2,'scan_sieve:null czyści sito, top-12 zostaje');
  {
   const nSieve=fev.length;
   const vetPayload={batch_id:VETFIX.batch_id,cycleTs:VETFIX.cycleTs,interval_s:VETFIX.interval_s_live,batch_s:VETFIX.batch_s,total:VETFIX.total+4,handoff_n:VETFIX.handoff_n,items:VETFIX.items.concat([
@@ -166,7 +201,7 @@ try{let t10=null;for(let i=0;i<30&&!t10;i++){await wait(150);t10=await fetch('ht
   chk(bySym.CUSTOM&&bySym.CUSTOM.reason==='a<b≥c>z'&&bySym.DERP404&&bySym.DERP404.reason==='already_priced=h1 182.0>50.0'&&bySym.OnlyCats&&bySym.OnlyCats.reason==='rejected soft_reject <85 min ago, no clear price/volume move','cleanSieve zostawia < > ≥ w reason i ścina znaki sterujące');
   chk(fev.slice(nSieve).some(([e,d])=>e==='sieve'&&d.seat==='vet'&&d.batch_id===VETFIX.batch_id)&&fev.slice(nSieve).some(([e,d])=>e==='sieve'&&d.seat==='book'),'Socket sieve niesie {seat,...}');
   let scKeep=await fetch('http://localhost:3999/api/scan').then(r=>r.json());
-  chk(scKeep.total===1&&scKeep.scan_sieve==null,'vet_sieve nie zmienia /api/scan ani top-12');
+  chk(scKeep.total===2&&scKeep.scan_sieve==null,'vet_sieve nie zmienia /api/scan ani top-12');
   fr=await fp({positions:[],activity:[],scan_sieve:sieve});
   scKeep=await fetch('http://localhost:3999/api/scan').then(r=>r.json());
   const svAfter=await fetch('http://localhost:3999/api/sieve').then(r=>r.json());
@@ -607,7 +642,7 @@ try{let t10=null;for(let i=0;i<30&&!t10;i++){await wait(150);t10=await fetch('ht
  pf=await fetch('http://localhost:3999/api/portfolio').then(r=>r.json());
  chk(fr.s===200&&pf.fees===12.5,'portfolio.fees opcjonalne przechodzi');
  const v2=await fetch('http://localhost:3999/v2').then(async r=>({s:r.status,t:await r.text()}));
-  chk(v2.s===200&&/ARCADE OFFICE/.test(v2.t)&&/v2\.js\?v=15/.test(v2.t)&&/sieve-timing\.js\?v=15/.test(v2.t)&&/v2\.css\?v=15/.test(v2.t),'GET /v2 serwuje nową tablicę (cache v=15)');
+  chk(v2.s===200&&/ARCADE OFFICE/.test(v2.t)&&/v2\.js\?v=16/.test(v2.t)&&/sieve-timing\.js\?v=16/.test(v2.t)&&/v2\.css\?v=16/.test(v2.t),'GET /v2 serwuje nową tablicę (cache v=16)');
  const home=await fetch('http://localhost:3999/').then(async r=>({s:r.status,t:await r.text()}));
  chk(home.s===200&&/game\.js/.test(home.t)&&!/v2\.js/.test(home.t),'GET / nadal serwuje starą tablicę');
  fc.disconnect();
@@ -617,6 +652,7 @@ try{let t10=null;for(let i=0;i<30&&!t10;i++){await wait(150);t10=await fetch('ht
   const json=async()=>u.includes('dexscreener')?[{baseToken:{address:'MintLook123',name:'Look'},priceUsd:'1.25',priceChange:{m5:1.5,h1:2,h6:3,h24:4},volume:{h1:900},fdv:1000,marketCap:800,liquidity:{usd:50},txns:{h1:{buys:7,sells:2}},pairCreatedAt:1700000000000,pairAddress:'PAIRLOOK',info:{imageUrl:'https://img.example/a.png'}}]
    :u.includes('ohlcv')?{data:{attributes:{ohlcv_list:[[1700000000,1,1,1,1.2,3]]}}}:{data:{attributes:{holders:{count:42,distribution_percentage:{top_10:'11'}}}}};
   return {ok:true,status:200,json};};
+ const prevGt=process.env.SCAN_GT_ENABLED; process.env.SCAN_GT_ENABLED='1';
  try{const scn=createScan({io:{emit(){}},extra:()=>({}),onEnrich(){}});
   scn.watch([{address:'MintLook123',symbol:'LOOK',displaySymbol:'Look★',chain:'solana'}]);
   chk(scn.snapshot().total===0,'Adres pozycji nie wchodzi do rotacji skanu');
@@ -624,7 +660,7 @@ try{let t10=null;for(let i=0;i<30&&!t10;i++){await wait(150);t10=await fetch('ht
   const v=scn.lookup('MintLook123');
   chk(!!(v&&v.change5m===1.5&&v.change6h===3&&v.change24h===4&&v.volume1h===900&&v.fdv===1000&&v.buys1h===7&&v.sells1h===2&&v.pairCreatedAt===1700000000000&&v.holders===42&&v.chart&&v.chart.length===1),'DexScreener i GeckoTerminal biorą mint pozycji');
   chk(calls.some(u=>u.includes('dexscreener.com')&&u.includes('MintLook123'))&&calls.some(u=>u.includes('geckoterminal.com')&&u.includes('MintLook123')),'Zapytania idą na adres z watch()');
- }catch(e){chk(false,'Lookup mintu: '+e.message);}finally{global.fetch=origFetch;}
+ }catch(e){chk(false,'Lookup mintu: '+e.message);}finally{global.fetch=origFetch; if(prevGt==null) delete process.env.SCAN_GT_ENABLED; else process.env.SCAN_GT_ENABLED=prevGt;}
 }finally{srv.kill();}
 chk(require('./public/map.js').zoneAt(4*16,2*16+8)=='top10','Strefa Top 10 Krypto przy tablicy');
 b.disconnect();await wait(200);chk(got.a.some(([e])=>e=='playerLeft'),'A widzi wyjście B');a.disconnect();process.exit(ok?0:1);})();

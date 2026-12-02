@@ -1,10 +1,13 @@
 // Scan board data: one rotating token per cycle, enriched from public market APIs.
 // DexScreener supplies price, changes, volume, txns, FDV, age, image, pool address.
-// GeckoTerminal supplies the 1h OHLCV chart and holder counts. GeckoTerminal is
-// capped at 8 requests/minute (their public guidance is about 10).
+// GeckoTerminal chart/info jobs stay off unless SCAN_GT_ENABLED=1. v2 never reads
+// chart, holders or honeypot; only the old board does, and the socket payload is slim.
+// GeckoTerminal is capped at 8 requests/minute (their public guidance is about 10).
 module.exports=function createScan({io,extra,onEnrich,sieveEnabled}){
 const sieveOn=sieveEnabled===true;
+const gtOn=process.env.SCAN_GT_ENABLED==='1';
 const ROTATE=10000;
+const EMIT_MS=30000;
 const GT_MAX=8, GT_WIN=60000;
 const NET={
   solana:['solana','solana'], eth:['ethereum','eth'], ethereum:['ethereum','eth'],
@@ -22,7 +25,7 @@ const dex=new Map();   // address -> {at, fail, data}
 const ohlcv=new Map(); // pair -> {at, fail, rows}
 const info=new Map();  // address -> {at, fail, data}
 const gtTimes=[];
-let gtPause=0, busy=false, lastKey='', dexAt=0, dexErr=null;
+let gtPause=0, busy=false, lastKey='', dexAt=0, dexErr=null, lastEmitAt=0, emittedSig='';
 
 function indexNow(now){
   if(!items.length) return 0;
@@ -31,7 +34,7 @@ function indexNow(now){
 }
 function setFromTop(top){
   if(!top||!Array.isArray(top.items)) return;
-  const next=top.items.filter(notCheap).slice(0,12);
+  const next=top.items.slice(0,12);
   // Restart the 10s loop only when the batch (or a stage in it) changes, not on a price refresh.
   const stamp=top.cycleTs||top.updatedAt||'';
   const sig=next.map(t=>(t.address||'')+'|'+t.symbol+'|'+t.stage).join(';')+'#'+stamp;
@@ -46,8 +49,12 @@ function setFromTop(top){
 function setSieve(next){
   const sig=next?JSON.stringify(next):'';
   if(sig===sieveSig) return false;
-  sieveSig=sig; sieve=next||null; rev++; lastKey='';
-  maybeEmit(Date.now());
+  sieveSig=sig; sieve=next||null;
+  // Sieve stays out of the socket unless it is enabled, so a stored sieve must not
+  // bump rev (that would schedule a scan emit). When it is on, push it immediately.
+  if(!sieveOn) return true;
+  rev++; lastKey='';
+  maybeEmit(Date.now(), true);
   return true;
 }
 function view(it){
@@ -90,7 +97,11 @@ function view(it){
     pending:!!(addr&&!d)
   };
 }
-function snapshot(now){
+function prevBlock(){
+  if(!prev||!Array.isArray(prev.items)) return null;
+  return {updatedAt:prev.updatedAt||null, items:prev.items.slice(0,12).map(it=>({symbol:it.symbol,chain:it.chain,stage:it.stage,reason:it.reason,price:num(it.price),marketCap:num(it.marketCap),liquidity:num(it.liquidity),change1h:num(it.change1h),address:it.address||null}))};
+}
+function envelope(now, tokens){
   now=now||Date.now();
   const n=items.length, idx=indexNow(now);
   const start=Number.isFinite(cycleMs)?cycleMs:now;
@@ -98,26 +109,21 @@ function snapshot(now){
   const base={
     serverNow:now, rotateMs:ROTATE, cycleMs:start, cycleTs, rule, rev,
     index:idx, total:n, showMs:n?ROTATE-into:0,
-    tokens:items.map((it,i)=>{const v=view(it); if(i!==idx){const c=v.chart; if(c) v.chart=null;} return v;}),
-    prev:prev&&Array.isArray(prev.items)?{updatedAt:prev.updatedAt||null, items:prev.items.filter(notCheap).slice(0,12).map(it=>({symbol:it.symbol,chain:it.chain,stage:it.stage,reason:it.reason,price:num(it.price),marketCap:num(it.marketCap),liquidity:num(it.liquidity),change1h:num(it.change1h),address:it.address||null}))}:null,
+    tokens, prev:prevBlock(),
     dexError:dexErr, geckoPause:gtPause>now
   };
   return finishSnapshot(base);
 }
-function snapshotFull(now){
-  now=now||Date.now();
-  const n=items.length, idx=indexNow(now);
-  const start=Number.isFinite(cycleMs)?cycleMs:now;
-  const into=n?((now-start)%ROTATE+ROTATE)%ROTATE:0;
-  const base={
-    serverNow:now, rotateMs:ROTATE, cycleMs:start, cycleTs, rule, rev,
-    index:idx, total:n, showMs:n?ROTATE-into:0,
-    tokens:items.map(view),
-    prev:prev&&Array.isArray(prev.items)?{updatedAt:prev.updatedAt||null, items:prev.items.filter(notCheap).slice(0,12).map(it=>({symbol:it.symbol,chain:it.chain,stage:it.stage,reason:it.reason,price:num(it.price),marketCap:num(it.marketCap),liquidity:num(it.liquidity),change1h:num(it.change1h),address:it.address||null}))}:null,
-    dexError:dexErr, geckoPause:gtPause>now
+function wireTok(it){
+  const v=view(it);
+  return {
+    symbol:v.symbol, displaySymbol:it.displaySymbol||null, name:v.name, chain:v.chain, address:v.address,
+    image:v.image, stage:v.stage, reason:v.reason||'', price:v.price, marketCap:v.marketCap,
+    liquidity:v.liquidity, change1h:v.change1h
   };
-  return finishSnapshot(base);
 }
+function wireSnap(now){return envelope(now, items.map(wireTok));}
+function snapshotFull(now){return envelope(now, items.map(view));}
 function finishSnapshot(base){
   try{Object.assign(base, extra?extra():null);}catch{}
   if(sieveOn) base.scan_sieve=sieve||null;
@@ -146,12 +152,16 @@ function lookup(address){
   const v=view(it||{address, chain:'solana', symbol:''});
   return (v.sources&&(v.sources.dex||v.sources.chart||v.sources.info))?v:null;
 }
-function maybeEmit(now){
-  const idx=indexNow(now);
-  const key=(cycleMs||0)+'|'+idx+'|'+rev+'|'+extraSig;
-  if(key===lastKey) return;
-  lastKey=key;
-  try{io.emit('scan', snapshot(now));}catch(e){console.log('scan emit', e.message);}
+function maybeEmit(now, force){
+  // Rotation (idx) is not part of the key: the client advances the 10s rotor itself.
+  // At most one socket scan per 30s, unless setFromTop changed the batch (lastSig)
+  // or the caller forces it (sieve, only when that payload is actually on the wire).
+  const key=(cycleMs||0)+'|'+rev+'|'+extraSig;
+  const batchChanged=lastSig!==emittedSig;
+  if(!force && key===lastKey && !batchChanged) return;
+  if(!force && !batchChanged && lastEmitAt && now-lastEmitAt<EMIT_MS) return;
+  lastKey=key; lastEmitAt=now; emittedSig=lastSig;
+  try{io.emit('scan', wireSnap(now));}catch(e){console.log('scan emit', e.message);}
   try{if(onEnrich) onEnrich();}catch(e){console.log('scan enrich', e.message);}
 }
 
@@ -276,11 +286,11 @@ async function tick(){
   busy=true;
   try{
     if(now-dexAt>20000){dexAt=now;await refreshDex(now);}
-    else if(gtBudget(now)){const job=pickGt(now, indexNow(now)); if(job) await runGt(job, now);}
+    else if(gtOn&&gtBudget(now)){const job=pickGt(now, indexNow(now)); if(job) await runGt(job, now);}
   }catch(e){console.log('scan tick', e.message);}
   busy=false;
   maybeEmit(Date.now());
 }
 function start(){setInterval(()=>{tick().catch(e=>console.log('scan', e.message));}, 1000);}
-return {setFromTop, setSieve, snapshot:snapshotFull, start, notCheap, watch, lookup, tick};
+return {setFromTop, setSieve, snapshot:snapshotFull, wire:wireSnap, start, notCheap, watch, lookup, tick};
 };
